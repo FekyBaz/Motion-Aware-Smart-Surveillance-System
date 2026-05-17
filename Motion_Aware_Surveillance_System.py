@@ -1,281 +1,434 @@
+"""Motion-Aware Smart Surveillance System.
+
+This module implements an advanced, real-time smart surveillance system utilizing
+OpenCV and NumPy. Key features include background subtraction (MOG2), morphological
+noise filtering, object tracking, Canny edge detection, Hough transforms (lines & circles)
+for shape classification, virtual tripwire counting, and an interactive HUD.
+
+Structured with professional Object-Oriented principles, comprehensive type annotations,
+and robust logging.
+"""
+
+import math
+import os
+import sys
+import logging
+from typing import Dict, List, Tuple, Set, Optional, Any
+from dataclasses import dataclass, field
+
 import cv2
 import numpy as np
-import math
-import sys
-import os
 
-# Parameters for Option 2: Motion-Aware Smart Surveillance System
-params = {
-    "canny_low": 50,
-    "canny_high": 150,
-    "min_area": 1500,
-    "max_area": 90000,
-    "min_r": 15,
-    "max_r": 75,
-    "param2": 28,
-    "lines_thresh": 50,
-    "min_line_len": 35,
-    "max_line_gap": 12,
-    "line_y": 350
-}
+# Configure Logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger("SurveillanceSystem")
 
-# Counters for Surveillance System
-entered_count = 0
-left_count = 0
-active_objects_count = 0
 
-# Dictionary to store tracked objects: {id: {'center': (cx, cy), 'label': str, 'crossed': bool, 'lost_frames': int, 'history': list}}
-tracked_objects = {}
-next_object_id = 1
+@dataclass
+class SurveillanceConfig:
+    """Configuration parameters for the surveillance system."""
+    canny_low: int = 50
+    canny_high: int = 150
+    min_area: int = 1500
+    max_area: int = 90000
+    min_r: int = 15
+    max_r: int = 75
+    param2: int = 28
+    lines_thresh: int = 50
+    min_line_len: int = 35
+    max_line_gap: int = 12
+    line_y: int = 350
+    tracking_max_dist: float = 80.0
+    max_lost_frames: int = 15
+    history_limit: int = 20
+    video_source: Any = "traffic.mp4"
+    main_win_name: str = "Motion-Aware Smart Surveillance System"
+    ctrl_win_name: str = "Controls"
 
-def nothing(x): pass
 
-print("Option 2: Motion-Aware Smart Surveillance System")
-print("q: Quit | r: Reset Counters")
+@dataclass
+class TrackedObject:
+    """Represents a single tracked object within the surveillance scene."""
+    obj_id: int
+    center: Tuple[int, int]
+    label: str
+    color: Tuple[int, int, int]
+    crossed: bool = False
+    lost_frames: int = 0
+    history: List[Tuple[int, int]] = field(default_factory=list)
 
-video_path = "traffic.mp4"
-# Check if file exists before trying to open
-if not (os.path.exists(str(video_path)) or video_path == 0):
-    print(f"\n[ALERT]: Video file '{video_path}' was not found in the current directory.")
-    print("-> To test live webcam, change video_path to 0 in the code.")
-    print("-> Or copy your surveillance video file into this directory and name it 'traffic.mp4'.\n")
-    sys.exit(1)
+    def __post_init__(self) -> None:
+        if not self.history:
+            self.history = [self.center]
 
-# Background Subtractor MOG2 for Motion Detection
-fgbg = cv2.createBackgroundSubtractorMOG2(history=500, varThreshold=50, detectShadows=True)
-cap = cv2.VideoCapture(video_path)
+    def update(self, new_center: Tuple[int, int], new_label: str, new_color: Tuple[int, int, int], history_limit: int) -> None:
+        """Updates the state of the tracked object."""
+        self.center = new_center
+        self.label = new_label
+        self.color = new_color
+        self.lost_frames = 0
+        self.history.append(new_center)
+        if len(self.history) > history_limit:
+            self.history.pop(0)
 
-if not cap.isOpened():
-    print(f"[ERROR]: Could not open video source '{video_path}'.")
-    sys.exit(1)
 
-# Create GUI Windows
-main_win_name = "Motion-Aware Smart Surveillance System"
-ctrl_win_name = "Controls"
+@dataclass
+class DetectionResult:
+    """Data container for a detected bounding box and its shape attributes."""
+    bbox: Tuple[int, int, int, int]  # (x, y, w, h)
+    center: Tuple[int, int]
+    label: str
+    color: Tuple[int, int, int]
+    circles_count: int
+    lines_count: int
 
-cv2.namedWindow(main_win_name, cv2.WINDOW_NORMAL)
-cv2.resizeWindow(main_win_name, 900, 600)
 
-cv2.namedWindow(ctrl_win_name, cv2.WINDOW_NORMAL)
-cv2.resizeWindow(ctrl_win_name, 700, 550)
+class MotionDetector:
+    """Handles background subtraction and morphological noise removal."""
 
-cv2.createTrackbar("Canny Low", ctrl_win_name, params["canny_low"], 255, nothing)
-cv2.createTrackbar("Canny High", ctrl_win_name, params["canny_high"], 255, nothing)
-cv2.createTrackbar("Hough dp x10", ctrl_win_name, 12, 30, nothing)
-cv2.createTrackbar("Min Radius", ctrl_win_name, params["min_r"], 100, nothing)
-cv2.createTrackbar("Max Radius", ctrl_win_name, params["max_r"], 150, nothing)
-cv2.createTrackbar("Circle Sensitivity", ctrl_win_name, params["param2"], 80, nothing)
-cv2.createTrackbar("Lines Threshold", ctrl_win_name, params["lines_thresh"], 150, nothing)
-cv2.createTrackbar("Min Line Length", ctrl_win_name, params["min_line_len"], 150, nothing)
-cv2.createTrackbar("Min Area (x100)", ctrl_win_name, 15, 100, nothing)
-cv2.createTrackbar("Virtual Line Y", ctrl_win_name, params["line_y"], 580, nothing)
+    def __init__(self, history: int = 500, var_threshold: float = 50.0, detect_shadows: bool = True) -> None:
+        self.fgbg = cv2.createBackgroundSubtractorMOG2(
+            history=history, varThreshold=var_threshold, detectShadows=detect_shadows
+        )
+        self.kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
 
-while True:
-    # Check if user closed any window via the 'X' button
-    try:
-        if cv2.getWindowProperty(ctrl_win_name, cv2.WND_PROP_VISIBLE) < 1 or \
-           cv2.getWindowProperty(main_win_name, cv2.WND_PROP_VISIBLE) < 1:
-            break
-    except cv2.error:
-        # Window already closed or destroyed
-        break
+    def process_frame(self, frame: np.ndarray) -> np.ndarray:
+        """Applies MOG2 background subtraction and cleans up noise.
 
-    ret, frame = cap.read()
-    if not ret:
-        # Loop the video if we successfully read frames previously
-        if cap.get(cv2.CAP_PROP_POS_FRAMES) > 1:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            continue
-        else:
-            print("\n[ERROR]: Failed to read video or file is empty/corrupted.")
-            break
+        Args:
+            frame: BGR input video frame.
 
-    frame = cv2.resize(frame, (900, 600))
-    
-    # Read Trackbar Values dynamically
-    try:
-        canny_low = max(1, cv2.getTrackbarPos("Canny Low", ctrl_win_name))
-        canny_high = max(2, cv2.getTrackbarPos("Canny High", ctrl_win_name))
-        if canny_low >= canny_high: canny_high = canny_low + 1
-        
-        dp = max(1.0, cv2.getTrackbarPos("Hough dp x10", ctrl_win_name) / 10.0)
-        min_r = max(1, cv2.getTrackbarPos("Min Radius", ctrl_win_name))
-        max_r = max(2, cv2.getTrackbarPos("Max Radius", ctrl_win_name))
-        if min_r >= max_r: max_r = min_r + 1
-        
-        param2 = max(1, cv2.getTrackbarPos("Circle Sensitivity", ctrl_win_name))
-        lines_thresh = max(1, cv2.getTrackbarPos("Lines Threshold", ctrl_win_name))
-        min_line_len = max(1, cv2.getTrackbarPos("Min Line Length", ctrl_win_name))
-        min_area = max(500, cv2.getTrackbarPos("Min Area (x100)", ctrl_win_name) * 100)
-        line_y = max(20, cv2.getTrackbarPos("Virtual Line Y", ctrl_win_name))
-    except cv2.error:
-        break
+        Returns:
+            Binary mask containing clean foreground motion targets.
+        """
+        fgmask = self.fgbg.apply(frame)
+        # Remove shadows (represented by gray values around 127) by thresholding
+        _, thresh = cv2.threshold(fgmask, 200, 255, cv2.THRESH_BINARY)
 
-    # 1 & 2. Motion Detection & Processing
-    fgmask = fgbg.apply(frame)
-    # Remove shadows (gray values around 127) by thresholding
-    _, thresh = cv2.threshold(fgmask, 200, 255, cv2.THRESH_BINARY)
-    
-    # Morphological Operations to remove noise and fill gaps (Requirement #2)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    clean_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
-    clean_mask = cv2.morphologyEx(clean_mask, cv2.MORPH_CLOSE, kernel)
+        # Advanced Morphological filtering: Open to remove speckles, Close to fill target gaps
+        clean_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, self.kernel)
+        clean_mask = cv2.morphologyEx(clean_mask, cv2.MORPH_CLOSE, self.kernel)
+        return clean_mask
 
-    # 3. Object Detection (Contours)
-    contours, _ = cv2.findContours(clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    
-    current_detections = []  # list of (x, y, w, h, center, label, color, circles_count, lines_count)
 
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area < min_area or area > params["max_area"]:
-            continue
+class ObjectAnalyzer:
+    """Analyzes regions of interest (ROIs) to classify targets based on shapes and dimensions."""
 
-        x, y, w, h = cv2.boundingRect(cnt)
-        roi = frame[y:y+h, x:x+w]
-        if roi.size == 0:
-            continue
+    def __init__(self, config: SurveillanceConfig) -> None:
+        self.config = config
 
-        # 4. Edge Detection (Canny required)
-        gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray_roi, (5, 5), 0)
-        edges = cv2.Canny(blurred, canny_low, canny_high)
+    def analyze(self, frame: np.ndarray, clean_mask: np.ndarray, dp: float) -> List[DetectionResult]:
+        """Finds contours and analyzes each region of interest for lines, circles, and classes."""
+        contours, _ = cv2.findContours(clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        detections: List[DetectionResult] = []
 
-        # 5. Hough Transform (Circles and Lines)
-        circles = cv2.HoughCircles(blurred, cv2.HOUGH_GRADIENT, dp, minDist=25,
-                                   param1=50, param2=param2, minRadius=min_r, maxRadius=max_r)
-        
-        lines = cv2.HoughLinesP(edges, 1, np.pi/180, lines_thresh,
-                                minLineLength=min_line_len, maxLineGap=params["max_line_gap"])
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area < self.config.min_area or area > self.config.max_area:
+                continue
 
-        circles_count = len(circles[0]) if circles is not None else 0
-        lines_count = len(lines) if lines is not None else 0
+            x, y, w, h = cv2.boundingRect(cnt)
+            roi = frame[y:y + h, x:x + w]
+            if roi.size == 0:
+                continue
 
-        # Draw Shapes on ROI
-        if circles is not None:
-            circles_d = np.uint16(np.around(circles))
-            for cx_circ, cy_circ, r_circ in circles_d[0]:
-                cv2.circle(roi, (cx_circ, cy_circ), r_circ, (0, 255, 255), 2)
+            # Convert ROI to grayscale and smooth
+            gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            blurred = cv2.GaussianBlur(gray_roi, (5, 5), 0)
+            edges = cv2.Canny(blurred, self.config.canny_low, self.config.canny_high)
 
-        if lines is not None:
-            for line in lines:
-                lx1, ly1, lx2, ly2 = line[0]
-                cv2.line(roi, (lx1, ly1), (lx2, ly2), (255, 0, 255), 2)
+            # Hough Transforms
+            circles = cv2.HoughCircles(
+                blurred, cv2.HOUGH_GRADIENT, dp, minDist=25,
+                param1=50, param2=self.config.param2,
+                minRadius=self.config.min_r, maxRadius=self.config.max_r
+            )
+            lines = cv2.HoughLinesP(
+                edges, 1, np.pi / 180, self.config.lines_thresh,
+                minLineLength=self.config.min_line_len, maxLineGap=self.config.max_line_gap
+            )
 
-        # 6. Object Classification (Size, Shape, Movement)
-        aspect_ratio = w / float(h)
-        if area < 12000 and aspect_ratio < 0.9:
-            label, color = "Person", (0, 255, 255)
-        elif area > 35000 or lines_count >= 10:
-            label, color = "Truck/Bus", (0, 80, 255)
-        elif circles_count >= 2 and area < 20000:
-            label, color = "Bicycle", (255, 0, 0)
-        elif lines_count >= 6 or area >= 12000:
-            label, color = "Car", (0, 255, 0)
-        else:
-            label, color = "Moving Target", (200, 200, 200)
+            circles_count = len(circles[0]) if circles is not None else 0
+            lines_count = len(lines) if lines is not None else 0
 
-        center = (x + w // 2, y + h // 2)
-        current_detections.append((x, y, w, h, center, label, color, circles_count, lines_count))
+            # Draw internal shape overlays on ROI
+            if circles is not None:
+                circles_d = np.uint16(np.around(circles))
+                for cx_circ, cy_circ, r_circ in circles_d[0]:
+                    cv2.circle(roi, (cx_circ, cy_circ), r_circ, (0, 255, 255), 2)
 
-    # 7. Tracking & Line Crossing (Counting)
-    updated_object_ids = set()
-    active_objects_count = len(current_detections)
+            if lines is not None:
+                for line in lines:
+                    lx1, ly1, lx2, ly2 = line[0]
+                    cv2.line(roi, (lx1, ly1), (lx2, ly2), (255, 0, 255), 2)
 
-    for det in current_detections:
-        x, y, w, h, center, label, color, c_cnt, l_cnt = det
-        cx, cy = center
-        
-        # Match with existing tracked objects
-        matched_id = None
-        min_dist = float('inf')
-        for obj_id, obj_data in tracked_objects.items():
-            prev_cx, prev_cy = obj_data["center"]
-            dist = math.hypot(cx - prev_cx, cy - prev_cy)
-            if dist < 80 and dist < min_dist:
-                min_dist = dist
-                matched_id = obj_id
+            # Object Classification Logic
+            aspect_ratio = w / float(h)
+            if area < 12000 and aspect_ratio < 0.9:
+                label, color = "Person", (0, 255, 255)  # Yellow
+            elif area > 35000 or lines_count >= 10:
+                label, color = "Truck/Bus", (0, 80, 255)  # Red/Orange
+            elif circles_count >= 2 and area < 20000:
+                label, color = "Bicycle", (255, 0, 0)  # Blue
+            elif lines_count >= 6 or area >= 12000:
+                label, color = "Car", (0, 255, 0)  # Green
+            else:
+                label, color = "Moving Target", (200, 200, 200)  # Gray
 
-        if matched_id is not None:
-            obj = tracked_objects[matched_id]
-            prev_cy = obj["center"][1]
-            obj["center"] = center
-            obj["label"] = label
-            obj["lost_frames"] = 0
-            obj["history"].append(center)
-            if len(obj["history"]) > 20: obj["history"].pop(0)
+            center = (x + w // 2, y + h // 2)
+            detections.append(DetectionResult(
+                bbox=(x, y, w, h),
+                center=center,
+                label=label,
+                color=color,
+                circles_count=circles_count,
+                lines_count=lines_count
+            ))
 
-            # Virtual Line Crossing Check
-            if not obj["crossed"]:
-                if prev_cy < line_y <= cy:
-                    entered_count += 1
-                    obj["crossed"] = True
-                elif prev_cy > line_y >= cy:
-                    left_count += 1
-                    obj["crossed"] = True
-            updated_object_ids.add(matched_id)
-            curr_id = matched_id
-        else:
-            # New Object
-            curr_id = next_object_id
-            tracked_objects[curr_id] = {
-                "center": center, "label": label, "crossed": False, "lost_frames": 0, "history": [center]
-            }
-            updated_object_ids.add(curr_id)
-            next_object_id += 1
+        return detections
 
-        # 8. Display on Frame
-        cv2.rectangle(frame, (x, y), (x+w, y+h), color, 3)
-        cv2.putText(frame, f"#{curr_id} {label}", (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
-        info = f"C:{c_cnt} L:{l_cnt}"
-        cv2.putText(frame, info, (x, y+h+25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-        
-        # Draw Trajectory
-        hist = tracked_objects[curr_id]["history"]
-        for pt_idx in range(1, len(hist)):
-            cv2.line(frame, hist[pt_idx-1], hist[pt_idx], (0, 150, 255), 2)
 
-    # Clean up lost objects
-    lost_ids = []
-    for obj_id, obj_data in tracked_objects.items():
-        if obj_id not in updated_object_ids:
-            obj_data["lost_frames"] += 1
-            if obj_data["lost_frames"] > 15:
-                lost_ids.append(obj_id)
-    for id_to_remove in lost_ids:
-        del tracked_objects[id_to_remove]
+class SurveillanceTracker:
+    """Manages tracking identities across frames and calculates virtual tripwire crossings."""
 
-    # Draw Virtual Line on Frame
-    cv2.line(frame, (0, line_y), (frame.shape[1], line_y), (0, 0, 255), 3)
-    cv2.putText(frame, "VIRTUAL LINE (SURVEILLANCE TRIPWIRE)", (10, line_y - 10),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+    def __init__(self, config: SurveillanceConfig) -> None:
+        self.config = config
+        self.tracked_objects: Dict[int, TrackedObject] = {}
+        self.next_object_id: int = 1
+        self.entered_count: int = 0
+        self.left_count: int = 0
+        self.active_count: int = 0
 
-    # Counters Panel
-    panel_h = 160
-    panel_w = 340
-    cv2.rectangle(frame, (10, 10), (panel_w, panel_h), (20, 20, 20), -1)
-    cv2.rectangle(frame, (10, 10), (panel_w, panel_h), (160, 160, 160), 1)
-    cv2.putText(frame, "SURVEILLANCE MONITOR", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-    cv2.line(frame, (20, 52), (panel_w - 20, 52), (160, 160, 160), 1)
+    def update(self, detections: List[DetectionResult]) -> List[Tuple[DetectionResult, int]]:
+        """Matches detections with tracked objects and computes crossings.
 
-    surveillance_counters = [
-        (f"Entered Scene: {entered_count}", (0, 255, 0)),
-        (f"Left Scene: {left_count}", (0, 165, 255)),
-        (f"Active Targets: {active_objects_count}", (255, 255, 0))
-    ]
+        Args:
+            detections: List of current frame detections.
 
-    for i, (text, col) in enumerate(surveillance_counters):
-        cv2.putText(frame, text, (20, 85 + i*30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
+        Returns:
+            List of tuples pairing each DetectionResult with its assigned object ID.
+        """
+        self.active_count = len(detections)
+        updated_ids: Set[int] = set()
+        matched_results: List[Tuple[DetectionResult, int]] = []
 
-    cv2.imshow(main_win_name, frame)
+        for det in detections:
+            cx, cy = det.center
+            matched_id: Optional[int] = None
+            min_dist = float('inf')
 
-    key = cv2.waitKey(1) & 0xFF
-    if key == ord('q'):
-        break
-    elif key == ord('r'):
-        entered_count = left_count = 0
-        tracked_objects.clear()
-        print("Surveillance Counters Reset!")
+            for obj_id, obj_data in self.tracked_objects.items():
+                prev_cx, prev_cy = obj_data.center
+                dist = math.hypot(cx - prev_cx, cy - prev_cy)
+                if dist < self.config.tracking_max_dist and dist < min_dist:
+                    min_dist = dist
+                    matched_id = obj_id
 
-cap.release()
-cv2.destroyAllWindows()
+            if matched_id is not None:
+                obj = self.tracked_objects[matched_id]
+                prev_cy = obj.center[1]
+                obj.update(det.center, det.label, det.color, self.config.history_limit)
+
+                # Virtual Line Crossing Check
+                if not obj.crossed:
+                    if prev_cy < self.config.line_y <= cy:
+                        self.entered_count += 1
+                        obj.crossed = True
+                        logger.info("Object #%d [%s] entered the scene (Y=%d).", matched_id, det.label, self.config.line_y)
+                    elif prev_cy > self.config.line_y >= cy:
+                        self.left_count += 1
+                        obj.crossed = True
+                        logger.info("Object #%d [%s] left the scene (Y=%d).", matched_id, det.label, self.config.line_y)
+
+                updated_ids.add(matched_id)
+                curr_id = matched_id
+            else:
+                # Register new object
+                curr_id = self.next_object_id
+                self.tracked_objects[curr_id] = TrackedObject(
+                    obj_id=curr_id, center=det.center, label=det.label, color=det.color
+                )
+                updated_ids.add(curr_id)
+                self.next_object_id += 1
+
+            matched_results.append((det, curr_id))
+
+        # Purge lost objects
+        lost_ids = []
+        for obj_id, obj_data in self.tracked_objects.items():
+            if obj_id not in updated_ids:
+                obj_data.lost_frames += 1
+                if obj_data.lost_frames > self.config.max_lost_frames:
+                    lost_ids.append(obj_id)
+        for id_to_remove in lost_ids:
+            del self.tracked_objects[id_to_remove]
+
+        return matched_results
+
+    def reset_counters(self) -> None:
+        """Resets all tracking histories and counter statistics."""
+        self.entered_count = 0
+        self.left_count = 0
+        self.tracked_objects.clear()
+        logger.info("Surveillance counters and object registries successfully reset.")
+
+
+class HUDOverlay:
+    """Renders HUD information, counters, bounding boxes, and trajectories on the video frame."""
+
+    @staticmethod
+    def draw(frame: np.ndarray, matched_results: List[Tuple[DetectionResult, int]], tracker: SurveillanceTracker, config: SurveillanceConfig) -> None:
+        """Overlays bounding boxes, labels, tripwire, and statistics dashboard on the frame."""
+        # 1. Bounding Boxes and Trajectories
+        for det, obj_id in matched_results:
+            x, y, w, h = det.bbox
+            cv2.rectangle(frame, (x, y), (x + w, y + h), det.color, 3)
+            cv2.putText(frame, f"#{obj_id} {det.label}", (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.75, det.color, 2)
+            cv2.putText(frame, f"C:{det.circles_count} L:{det.lines_count}", (x, y + h + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+
+            # Draw Motion Trajectory
+            if obj_id in tracker.tracked_objects:
+                hist = tracker.tracked_objects[obj_id].history
+                for i in range(1, len(hist)):
+                    cv2.line(frame, hist[i - 1], hist[i], (0, 150, 255), 2)
+
+        # 2. Virtual Line (Tripwire)
+        cv2.line(frame, (0, config.line_y), (frame.shape[1], config.line_y), (0, 0, 255), 3)
+        cv2.putText(frame, "VIRTUAL LINE (SURVEILLANCE TRIPWIRE)", (10, config.line_y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+
+        # 3. Counters Dashboard Panel
+        panel_h, panel_w = 160, 340
+        cv2.rectangle(frame, (10, 10), (panel_w, panel_h), (20, 20, 20), -1)
+        cv2.rectangle(frame, (10, 10), (panel_w, panel_h), (160, 160, 160), 1)
+        cv2.putText(frame, "SURVEILLANCE MONITOR", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+        cv2.line(frame, (20, 52), (panel_w - 20, 52), (160, 160, 160), 1)
+
+        stats = [
+            (f"Entered Scene: {tracker.entered_count}", (0, 255, 0)),
+            (f"Left Scene: {tracker.left_count}", (0, 165, 255)),
+            (f"Active Targets: {tracker.active_count}", (255, 255, 0))
+        ]
+        for i, (text, col) in enumerate(stats):
+            cv2.putText(frame, text, (20, 85 + i * 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
+
+
+class SurveillanceApp:
+    """Manages the application lifecycle, GUI controls, and frame processing loop."""
+
+    def __init__(self, config: SurveillanceConfig) -> None:
+        self.config = config
+        self.detector = MotionDetector()
+        self.analyzer = ObjectAnalyzer(self.config)
+        self.tracker = SurveillanceTracker(self.config)
+        self.cap: Optional[cv2.VideoCapture] = None
+
+    def _setup_gui(self) -> None:
+        """Initializes OpenCV windows and interactive trackbars."""
+        def nothing(x: int) -> None: pass
+
+        cv2.namedWindow(self.config.main_win_name, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(self.config.main_win_name, 900, 600)
+
+        cv2.namedWindow(self.config.ctrl_win_name, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(self.config.ctrl_win_name, 700, 550)
+
+        cv2.createTrackbar("Canny Low", self.config.ctrl_win_name, self.config.canny_low, 255, nothing)
+        cv2.createTrackbar("Canny High", self.config.ctrl_win_name, self.config.canny_high, 255, nothing)
+        cv2.createTrackbar("Hough dp x10", self.config.ctrl_win_name, 12, 30, nothing)
+        cv2.createTrackbar("Min Radius", self.config.ctrl_win_name, self.config.min_r, 100, nothing)
+        cv2.createTrackbar("Max Radius", self.config.ctrl_win_name, self.config.max_r, 150, nothing)
+        cv2.createTrackbar("Circle Sensitivity", self.config.ctrl_win_name, self.config.param2, 80, nothing)
+        cv2.createTrackbar("Lines Threshold", self.config.ctrl_win_name, self.config.lines_thresh, 150, nothing)
+        cv2.createTrackbar("Min Line Length", self.config.ctrl_win_name, self.config.min_line_len, 150, nothing)
+        cv2.createTrackbar("Min Area (x100)", self.config.ctrl_win_name, self.config.min_area // 100, 100, nothing)
+        cv2.createTrackbar("Virtual Line Y", self.config.ctrl_win_name, self.config.line_y, 580, nothing)
+
+    def _sync_trackbars(self) -> float:
+        """Reads GUI trackbars and updates internal configuration."""
+        try:
+            self.config.canny_low = max(1, cv2.getTrackbarPos("Canny Low", self.config.ctrl_win_name))
+            self.config.canny_high = max(2, cv2.getTrackbarPos("Canny High", self.config.ctrl_win_name))
+            if self.config.canny_low >= self.config.canny_high:
+                self.config.canny_high = self.config.canny_low + 1
+
+            dp = max(1.0, cv2.getTrackbarPos("Hough dp x10", self.config.ctrl_win_name) / 10.0)
+            self.config.min_r = max(1, cv2.getTrackbarPos("Min Radius", self.config.ctrl_win_name))
+            self.config.max_r = max(2, cv2.getTrackbarPos("Max Radius", self.config.ctrl_win_name))
+            if self.config.min_r >= self.config.max_r:
+                self.config.max_r = self.config.min_r + 1
+
+            self.config.param2 = max(1, cv2.getTrackbarPos("Circle Sensitivity", self.config.ctrl_win_name))
+            self.config.lines_thresh = max(1, cv2.getTrackbarPos("Lines Threshold", self.config.ctrl_win_name))
+            self.config.min_line_len = max(1, cv2.getTrackbarPos("Min Line Length", self.config.ctrl_win_name))
+            self.config.min_area = max(500, cv2.getTrackbarPos("Min Area (x100)", self.config.ctrl_win_name) * 100)
+            self.config.line_y = max(20, cv2.getTrackbarPos("Virtual Line Y", self.config.ctrl_win_name))
+            return dp
+        except cv2.error:
+            return 1.2
+
+    def run(self) -> None:
+        """Executes the surveillance video stream and real-time processing loop."""
+        logger.info("Initializing Motion-Aware Smart Surveillance System...")
+        logger.info("Key bindings: [q] Quit | [r] Reset Counters")
+
+        if not (os.path.exists(str(self.config.video_source)) or self.config.video_source == 0):
+            logger.error("Video file '%s' was not found in the current directory.", self.config.video_source)
+            logger.info("Please copy '%s' into this directory or change video_source to 0 for webcam.", self.config.video_source)
+            sys.exit(1)
+
+        self.cap = cv2.VideoCapture(self.config.video_source)
+        if not self.cap.isOpened():
+            logger.error("Could not open video source '%s'.", self.config.video_source)
+            sys.exit(1)
+
+        self._setup_gui()
+
+        while True:
+            # Check window visibility status
+            try:
+                if cv2.getWindowProperty(self.config.ctrl_win_name, cv2.WND_PROP_VISIBLE) < 1 or \
+                   cv2.getWindowProperty(self.config.main_win_name, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+            except cv2.error:
+                break
+
+            ret, frame = self.cap.read()
+            if not ret:
+                # Loop video if end is reached
+                if self.cap.get(cv2.CAP_PROP_POS_FRAMES) > 1:
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                else:
+                    logger.error("Failed to read video frame or stream is corrupted.")
+                    break
+
+            frame = cv2.resize(frame, (900, 600))
+            dp = self._sync_trackbars()
+
+            clean_mask = self.detector.process_frame(frame)
+            detections = self.analyzer.analyze(frame, clean_mask, dp)
+            matched_results = self.tracker.update(detections)
+
+            HUDOverlay.draw(frame, matched_results, self.tracker, self.config)
+            cv2.imshow(self.config.main_win_name, frame)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('q'):
+                logger.info("Shutting down surveillance system...")
+                break
+            elif key == ord('r'):
+                self.tracker.reset_counters()
+
+        if self.cap is not None:
+            self.cap.release()
+        cv2.destroyAllWindows()
+        logger.info("System successfully closed.")
+
+
+if __name__ == "__main__":
+    app = SurveillanceApp(SurveillanceConfig())
+    app.run()
